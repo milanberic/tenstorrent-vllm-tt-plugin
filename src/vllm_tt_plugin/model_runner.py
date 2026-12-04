@@ -13,6 +13,7 @@ import regex as re
 import torch
 import ttnn
 from vllm.config import VllmConfig
+from vllm.model_executor.model_loader import get_model_architecture
 from vllm.multimodal.inputs import MultiModalFeatureSpec
 from vllm.tasks import GenerationTask, PoolingTask, SupportedTask
 from vllm.utils.math_utils import cdiv
@@ -23,6 +24,7 @@ from vllm.v1.kv_cache_interface import (
 )
 from vllm.v1.outputs import (
     EMPTY_MODEL_RUNNER_OUTPUT,
+    DraftTokenIds,
     LogprobsLists,
     LogprobsTensors,
     ModelRunnerOutput,
@@ -36,6 +38,12 @@ from vllm_tt_plugin.async_decode import (
     CompletedDecodeStep,
     DeferredDecodeOutput,
     TTAsyncDecodeController,
+)
+from vllm_tt_plugin.capabilities import (
+    accepts_prefill_occupied_slots,
+    exposes_row_split_decision,
+    needs_request_rope_deltas,
+    supports_topk_logprobs,
 )
 from vllm_tt_plugin.config import (
     get_tt_data_parallel_size,
@@ -51,7 +59,7 @@ from vllm_tt_plugin.input_batch import (
     build_cached_request_state,
     clone_torch_generator,
 )
-from vllm_tt_plugin.lane_scheduler import get_tt_step_plan
+from vllm_tt_plugin.lane_scheduler import get_tt_step_plan, mark_row_split_prefill
 from vllm_tt_plugin.loader import TTModelLoader
 from vllm_tt_plugin.logger import init_tt_logger
 from vllm_tt_plugin.logprobs import build_device_logprobs
@@ -61,6 +69,12 @@ from vllm_tt_plugin.model_input import (
     slice_tt_sampling_params,
 )
 from vllm_tt_plugin.platform import TTPlatform
+from vllm_tt_plugin.spec_decode import (
+    apply_emitted_tokens,
+    build_spec_runner_output,
+    draft_token_ids,
+    model_owned_spec_tokens,
+)
 from vllm_tt_plugin.structured_output import (
     has_structured_outputs,
     reorder_grammar_bitmask_for_tt_batch,
@@ -137,9 +151,15 @@ class TTModelRunner:
         if self.model_config.is_encoder_decoder:
             raise ValueError("Encoder-decoder models aren't yet supported for TT")
 
+        # Resolved without loading the model, so available to all DP ranks.
+        model_class, _ = get_model_architecture(self.model_config)
+
         # Detect if the model has "mrope" rope_scaling type.
-        # mrope requires keeping "rope_deltas" between prefill/decode phases.
-        self.request_specific_rope = bool(self.model_config.uses_mrope)
+        # mrope requires keeping "rope_deltas" between prefill/decode phases,
+        # unless the model applies them itself.
+        self.request_specific_rope = needs_request_rope_deltas(
+            model_class, self.model_config.uses_mrope
+        )
         if self.request_specific_rope:
             self.previous_req_ids: set[str] = set()
 
@@ -151,15 +171,24 @@ class TTModelRunner:
         # Whether to sample on device
         self.sample_on_device_mode = getattr(TTPlatform, "sample_on_device_mode", None)
         assert self.sample_on_device_mode in (None, "all", "decode_only")
-        # Whether the model supports top-K logprobs on device.
-        # Detected from model_type (available to all DP ranks without
-        # requiring the model to be loaded). Models like gpt-oss-120b
-        # set use_topk_logprobs=True and return top-32 logprobs from device.
-        # TODO: Update this check as more models add top-K logprobs support.
+        # Whether the model supports top-K logprobs on device, as declared by
+        # the model class. Models like gpt-oss-120b set use_topk_logprobs=True
+        # and return top-32 logprobs from device.
         # https://github.com/tenstorrent/tt-metal/issues/40810
-        self.supports_topk_logprobs = (
-            self.model_config.hf_config.model_type == "gpt_oss"
+        self.supports_topk_logprobs = supports_topk_logprobs(
+            model_class, self.model_config.hf_config.model_type
         )
+        # Whether prefill_forward takes the slots other live requests hold.
+        self.accepts_prefill_occupied_slots = accepts_prefill_occupied_slots(
+            model_class
+        )
+        # Whether the model reports a prefill that overwrote every row's KV.
+        self.exposes_row_split_decision = exposes_row_split_decision(model_class)
+        # Model-owned speculative decoding (spec_decode.py): up to this many
+        # drafts per request and step (0: off), and the last step's drafts
+        # for take_draft_token_ids.
+        self.model_owned_spec_tokens = model_owned_spec_tokens(vllm_config)
+        self._draft_token_ids: DraftTokenIds | None = None
 
         logger.info(
             "TTModelRunner: trace_mode=%s, "
@@ -1361,11 +1390,15 @@ class TTModelRunner:
         # Lane-DP lays requests out at sparse stable slots. Request-specific
         # RoPE (mrope/vision models) instead assumes front-packed request rows,
         # so the two are incompatible until the RoPE delta mapping is made
-        # slot-aware. No lane-DP model needs it.
+        # slot-aware. An M-RoPE model that applies its deltas itself (e.g. a
+        # text-only one, whose deltas are 0) declares
+        # `supports_model_owned_rope_deltas` and does not reach this.
         if self.request_specific_rope:
             raise NotImplementedError(
                 "lane-DP does not support request-specific RoPE "
-                "(mrope/vision models) yet"
+                "(mrope/vision models) yet; a model that applies its own "
+                "M-RoPE deltas can declare "
+                "`model_capabilities['supports_model_owned_rope_deltas']`"
             )
 
         lane_batch = self.lane_batch
@@ -1401,6 +1434,19 @@ class TTModelRunner:
 
         # Grammar is applied at sample time, so the forward builds without it.
         model_input = lane_batch.build_model_input(self, scheduler_output, None, plan)
+        if (
+            plan.is_decode
+            and self.model_owned_spec_tokens
+            and model_input.perform_device_sampling
+        ):
+            # Model-owned speculative step: the model verifies the drafts vLLM
+            # scheduled and returns each request's emitted tokens and next
+            # drafts. A step the device cannot sample (structured output,
+            # host-only parameters) takes the plain path below: one token per
+            # request, its scheduled drafts all rejected.
+            return self._execute_spec_lane_decode(
+                scheduler_output, model_input, scheduled_rows
+            )
         if plan.is_decode:
             # ``slot_grammar_bitmask`` reorders against the full decode capacity.
             lane_total = plan.capacity
@@ -1427,10 +1473,14 @@ class TTModelRunner:
             tt_out = finalized.tt_out
             tt_log_probs = finalized.tt_log_probs
             is_decode = True
+            row_split = False
         else:
             # Prefill reorders against the per-lane request capacity.
             lane_total = lane_batch.max_num_reqs
             tt_out = self.submit_prefill(model_input, model_input.unpadded_batch_size)
+            row_split = self.exposes_row_split_decision and bool(
+                getattr(self.model, "row_split_prefilled", False)
+            )
             tt_log_probs = None
             assert isinstance(
                 model_input.tt_sampling_params.enable_log_probs, torch.Tensor
@@ -1457,9 +1507,67 @@ class TTModelRunner:
                 scheduled_rows=scheduled_rows,
                 is_decode=is_decode,
                 lane_total=lane_total,
+                row_split=row_split,
             )
         )
         return None
+
+    def _execute_spec_lane_decode(
+        self,
+        scheduler_output: SchedulerOutput,
+        model_input: TTModelInput,
+        scheduled_rows: list[int],
+    ) -> None:
+        """One model-owned speculative decode step (spec_decode.py): every
+        slot's last token plus the drafts vLLM scheduled for its request, in
+        one ``spec_decode_forward``. The output (each request's emitted tokens)
+        is built at ``sample_tokens`` like every lane step's, and the drafts
+        wait there for ``take_draft_token_ids``."""
+        lane_batch = self.lane_batch
+        scheduled_spec = scheduler_output.scheduled_spec_decode_tokens or {}
+        capacity = len(model_input.input_positions)
+        spec_tokens: list[list[int]] = [[] for _ in range(capacity)]
+        for row in scheduled_rows:
+            spec_tokens[row] = list(scheduled_spec.get(lane_batch.req_ids[row], ()))
+        kwargs = self.async_decode.decode_kwargs(model_input)
+        enable_trace = self.trace_mode in ["all", "decode_only"]
+        emitted, drafts = self.model.spec_decode_forward(
+            **kwargs, spec_tokens=spec_tokens, enable_trace=enable_trace
+        )
+        req_ids = [lane_batch.req_ids[row] for row in scheduled_rows]
+        step_emitted = [list(emitted[row]) for row in scheduled_rows]
+        step_drafts = [list(drafts[row]) for row in scheduled_rows]
+        self._pending_samples.append(
+            partial(
+                self._finish_spec_lane,
+                req_ids=req_ids,
+                emitted=step_emitted,
+                drafts=step_drafts,
+            )
+        )
+        return None
+
+    def _finish_spec_lane(
+        self,
+        grammar_output: GrammarOutput | None,
+        *,
+        req_ids: list[str],
+        emitted: list[list[int]],
+        drafts: list[list[int]],
+    ) -> ModelRunnerOutput:
+        """The runner output of a speculative step: the emitted tokens applied
+        to the persistent batch and reported as sampled tokens (variable count
+        per request); the drafts kept for ``take_draft_token_ids``. No grammar
+        here: a structured-output step never takes the speculative path."""
+        apply_emitted_tokens(self, req_ids, emitted)
+        self._draft_token_ids = draft_token_ids(req_ids, drafts)
+        return build_spec_runner_output(req_ids, emitted)
+
+    def take_draft_token_ids(self) -> DraftTokenIds | None:
+        """The drafts of the last speculative step (vLLM schedules them as the
+        requests' speculative tokens next), once; None when there are none."""
+        drafts, self._draft_token_ids = self._draft_token_ids, None
+        return drafts
 
     def _finish_lane_sync(
         self,
@@ -1471,8 +1579,11 @@ class TTModelRunner:
         scheduled_rows: list[int],
         is_decode: bool,
         lane_total: int,
+        row_split: bool = False,
     ) -> ModelRunnerOutput:
-        """Sample and build the runner output for a deferred lane forward."""
+        """Sample and build the runner output for a deferred lane forward,
+        marked for the scheduler when the prefill was a row split
+        (``mark_row_split_prefill``)."""
         model_input = self._apply_grammar_to_input(
             model_input, grammar_output, lane_total=lane_total
         )
@@ -1483,6 +1594,7 @@ class TTModelRunner:
         # the canonical merged output order.
         req_ids = [self.lane_batch.req_ids[row] for row in scheduled_rows]
 
+        output = None
         if not is_decode and model_input.prompt_lens is not None:
             lane_batch = self.lane_batch
             prompt_lens = np.asarray(model_input.prompt_lens)
@@ -1492,14 +1604,17 @@ class TTModelRunner:
             )
             intermediate_mask = prompt_lens < num_tokens
             if intermediate_mask.any():
-                return self._build_chunked_prefill_output(
+                output = self._build_chunked_prefill_output(
                     req_ids=req_ids,
                     sampled_token_ids=sampled,
                     logprobs=logprobs,
                     intermediate_mask=intermediate_mask,
                 )
-
-        return self.apply_and_build_runner_output(sampled, logprobs, req_ids=req_ids)
+        if output is None:
+            output = self.apply_and_build_runner_output(
+                sampled, logprobs, req_ids=req_ids
+            )
+        return mark_row_split_prefill(output) if row_split else output
 
     @torch.no_grad()
     def execute_model(
@@ -1828,7 +1943,17 @@ class TTModelRunner:
                     empty_slots.append(dp_rank * stride + i)
         if empty_slots is not None:
             kwargs["empty_slots"] = list(empty_slots)
+        if (
+            self.accepts_prefill_occupied_slots
+            and model_input.prefill_occupied_slots is not None
+        ):
+            kwargs["occupied_slots"] = list(model_input.prefill_occupied_slots)
 
+        if getattr(self, "exposes_row_split_decision", False):
+            # ``row_split_prefilled`` must describe this prefill only: cleared
+            # here, so a stale decision can never outlive its call, even for a
+            # model that sets it only on a row split or a prefill that raises.
+            self.model.row_split_prefilled = False
         if self.request_specific_rope:
             tt_out, rope_deltas = self.model.prefill_forward(**kwargs)
             # Store rope_deltas for each prefilled request

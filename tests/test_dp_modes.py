@@ -15,7 +15,11 @@ import ttnn
 from vllm.v1.core.sched import interface as sched_interface
 
 from vllm_tt_plugin import worker
-from vllm_tt_plugin.platform import TTPlatform
+from vllm_tt_plugin.config import (
+    get_tt_data_parallel_size,
+    uses_tt_row_local_kv_cache,
+)
+from vllm_tt_plugin.platform import TT_LANE_SCHEDULER_CLS, TTPlatform
 from vllm_tt_plugin.worker import TTWorker
 
 if not hasattr(sched_interface, "PauseState"):
@@ -132,6 +136,43 @@ class TestDPModes:
             == "vllm.v1.engine.core.DPEngineCoreProc"
         )
 
+    def test_declared_capabilities_enable_chunked_prefill_and_lane_dp(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        vllm_config: SimpleNamespace,
+    ) -> None:
+        # A non-Gemma, non-GPT-OSS model opts in by declaration alone.
+        monkeypatch.delenv("TT_LLAMA_TEXT_VER", raising=False)
+        monkeypatch.delenv("TT_QWEN3_TEXT_VER", raising=False)
+        model_class = type(
+            "Qwen4ExpForCausalLM",
+            (),
+            {
+                "__module__": "models.demos.qwen38_flash_next.tt.generator_vllm",
+                "model_capabilities": {
+                    "supports_chunked_prefill": True,
+                    "supports_tt_lane_dp": True,
+                },
+            },
+        )
+        vllm_config.model_config.hf_config.model_type = "qwen4_exp"
+        vllm_config.model_config.max_model_len = 8192
+        vllm_config.parallel_config.data_parallel_size = 8
+        vllm_config.scheduler_config.enable_chunked_prefill = True
+        vllm_config.scheduler_config.max_num_batched_tokens = 2048
+        vllm_config.scheduler_config.long_prefill_token_threshold = 512
+        vllm_config.scheduler_config.disable_chunked_mm_input = False
+
+        self.register_dummy_model(monkeypatch, vllm_config, model_class)
+
+        scheduler_config = vllm_config.scheduler_config
+        assert scheduler_config.enable_chunked_prefill is True
+        assert scheduler_config.max_num_batched_tokens == 2048
+        assert scheduler_config.long_prefill_token_threshold == 512
+        assert vllm_config.parallel_config.data_parallel_size == 1
+        assert get_tt_data_parallel_size(vllm_config) == 8
+        assert scheduler_config.scheduler_cls == TT_LANE_SCHEDULER_CLS
+
     def test_collapsed_standard_dp_rank_warms_up_model(self) -> None:
         worker = TTWorker.__new__(TTWorker)
         worker.enable_model_warmup = True
@@ -244,8 +285,13 @@ class TestDPModes:
         monkeypatch.setattr(
             worker,
             "open_mesh_device",
-            lambda _tt_config, _trace_mode, _local_dp_rank: mesh_device,
+            lambda _tt_config,
+            _trace_mode,
+            _local_dp_rank,
+            router_config=None: mesh_device,
         )
+        # No model class behind this bare worker: the default fabric router config.
+        monkeypatch.setattr(TTWorker, "_model_fabric_router_config", lambda _self: None)
         monkeypatch.setattr(worker, "TTModelRunner", lambda **_kwargs: model_runner)
 
         try:
@@ -312,3 +358,59 @@ class TestDPModes:
                 match="TT standard DP does not support MoE models yet",
             ):
                 TTPlatform.check_and_update_config(vllm_config)
+
+    @staticmethod
+    def _row_local_kv_model() -> type:
+        return type(
+            "RowLocalKVModel",
+            (),
+            {
+                "__module__": "models.demos.dummy.tt.dummy_vllm",
+                "model_capabilities": {
+                    "supports_prefix_caching": True,
+                    "has_row_local_kv_cache": True,
+                },
+            },
+        )
+
+    def test_row_local_kv_cache_is_recorded_for_lane_mode(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        vllm_config: SimpleNamespace,
+    ) -> None:
+        vllm_config.additional_config = {"_tt_resolved_lane_count": 2}
+        vllm_config.cache_config.enable_prefix_caching = True
+
+        self.register_dummy_model(monkeypatch, vllm_config, self._row_local_kv_model())
+
+        assert vllm_config.cache_config.enable_prefix_caching is True
+        assert uses_tt_row_local_kv_cache(vllm_config) is True
+
+    def test_row_local_kv_cache_disables_prefix_caching_without_lanes(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        vllm_config: SimpleNamespace,
+    ) -> None:
+        # One scheduler has no rows to keep a hit on, so a hit could land on a
+        # row whose KV does not hold the prefix: prefix caching goes off.
+        vllm_config.cache_config.enable_prefix_caching = True
+
+        self.register_dummy_model(monkeypatch, vllm_config, self._row_local_kv_model())
+
+        assert vllm_config.cache_config.enable_prefix_caching is False
+        assert uses_tt_row_local_kv_cache(vllm_config) is False
+
+    def test_paged_kv_model_does_not_cap_hits_per_row(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        vllm_config: SimpleNamespace,
+    ) -> None:
+        model = self._row_local_kv_model()
+        model.model_capabilities = {"supports_prefix_caching": True}
+        vllm_config.additional_config = {"_tt_resolved_lane_count": 2}
+        vllm_config.cache_config.enable_prefix_caching = True
+
+        self.register_dummy_model(monkeypatch, vllm_config, model)
+
+        assert vllm_config.cache_config.enable_prefix_caching is True
+        assert uses_tt_row_local_kv_cache(vllm_config) is False
